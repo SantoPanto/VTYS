@@ -2,13 +2,14 @@
 declare(strict_types=1);
 
 /**
- * Veritabanı Bağlantısı ve Otomatik Kurulum (XAMPP / MySQL / MariaDB)
+ * Veritabanı Bağlantısı ve Otomatik Kurulum (Docker / XAMPP / MySQL / MariaDB)
+ * Performans için doğrudan veritabanına bağlanır; şema kontrolü oturum başına bir kez yapılır.
  */
-define('DB_HOST', 'db');
-define('DB_PORT', '3306');
-define('DB_NAME', 'havayolu_db');
-define('DB_USER', 'root');
-define('DB_PASS', '');
+define('DB_HOST', getenv('DB_HOST') ?: 'db');
+define('DB_PORT', getenv('DB_PORT') ?: '3306');
+define('DB_NAME', getenv('DB_NAME') ?: 'havayolu_db');
+define('DB_USER', getenv('DB_USER') ?: 'root');
+define('DB_PASS', getenv('DB_PASS') !== false ? (string)getenv('DB_PASS') : '');
 
 $dbConnectionError = null;
 $pdo = null;
@@ -18,27 +19,39 @@ try {
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         PDO::ATTR_EMULATE_PREPARES   => false,
+        PDO::ATTR_PERSISTENT         => true,
     ];
 
-    // Önce veritabanı olmadan sunucuya bağlan ve veritabanı yoksa otomatik oluştur
-    $serverDsn = sprintf('mysql:host=%s;port=%s;charset=utf8mb4', DB_HOST, DB_PORT);
-    $pdo = new PDO($serverDsn, DB_USER, DB_PASS, $options);
+    try {
+        $dsn = sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', DB_HOST, DB_PORT, DB_NAME);
+        $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+    } catch (PDOException $e) {
+        // 1049: Veritabanı henüz yoksa oluşturup bağlan
+        if ((int)($e->errorInfo[1] ?? 0) === 1049) {
+            $serverDsn = sprintf('mysql:host=%s;port=%s;charset=utf8mb4', DB_HOST, DB_PORT);
+            $pdo = new PDO($serverDsn, DB_USER, DB_PASS, $options);
+            $pdo->exec(
+                'CREATE DATABASE IF NOT EXISTS `' . DB_NAME . '` CHARACTER SET utf8mb4 COLLATE utf8mb4_turkish_ci'
+            );
+            $pdo->exec('USE `' . DB_NAME . '`');
+            unset($_SESSION['schema_verified']);
+        } else {
+            throw $e;
+        }
+    }
 
-    $pdo->exec(
-        'CREATE DATABASE IF NOT EXISTS `' . DB_NAME . '` CHARACTER SET utf8mb4 COLLATE utf8mb4_turkish_ci'
-    );
-    $pdo->exec('USE `' . DB_NAME . '`');
-    $pdo->exec("SET NAMES 'utf8mb4' COLLATE 'utf8mb4_turkish_ci'");
-
-    // Tablolar mevcut değilse otomatik oluştur (3NF şeması)
-    ensureSchema($pdo);
+    // Her istekte 5x CREATE TABLE DDL kilidi oluşturmamak için oturum başına bir kez şema kontrolü yap
+    if (empty($_SESSION['schema_verified'])) {
+        ensureSchema($pdo);
+        $_SESSION['schema_verified'] = true;
+    }
 } catch (PDOException $e) {
     $dbConnectionError = $e->getMessage();
     $pdo = null;
 }
 
 /**
- * Veritabanı tablolarının varlığını garanti eder.
+ * Veritabanı tablolarının ve performans indekslerinin varlığını garanti eder.
  */
 function ensureSchema(PDO $pdo): void
 {
@@ -67,7 +80,8 @@ function ensureSchema(PDO $pdo): void
             `yas` INT NOT NULL,
             `cinsiyet` VARCHAR(10) NOT NULL,
             `adres` VARCHAR(255) NOT NULL,
-            PRIMARY KEY (`kimlik_no`)
+            PRIMARY KEY (`kimlik_no`),
+            INDEX `idx_yolcu_ad` (`ad`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_turkish_ci",
 
         "CREATE TABLE IF NOT EXISTS `UCUS` (
@@ -78,6 +92,7 @@ function ensureSchema(PDO $pdo): void
             `varis_yeri` VARCHAR(50) NOT NULL,
             `sirket_kodu` VARCHAR(10) NOT NULL,
             PRIMARY KEY (`ucus_no`),
+            INDEX `idx_ucus_kalkis` (`kalkis_saati`),
             CONSTRAINT `fk_ucus_sirket`
                 FOREIGN KEY (`sirket_kodu`)
                 REFERENCES `HAVAYOLU_SIRKETI` (`sirket_kodu`)
@@ -92,6 +107,7 @@ function ensureSchema(PDO $pdo): void
             `kimlik_no` VARCHAR(11) NOT NULL,
             `ucus_no` VARCHAR(15) NOT NULL,
             PRIMARY KEY (`rezervasyon_kodu`),
+            INDEX `idx_rez_tarih` (`tarih`),
             CONSTRAINT `fk_rezervasyon_yolcu`
                 FOREIGN KEY (`kimlik_no`)
                 REFERENCES `YOLCU` (`kimlik_no`)

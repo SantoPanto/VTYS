@@ -1,26 +1,90 @@
 <?php
 declare(strict_types=1);
 /**
- * Özet Paneli, Populate (Veri Doldurma) ve SQL Komut Örnekleri
+ * Özet Paneli, Populate (Veri Doldurma), Verileri Sıfırlama ve Sayfalanmış Canlı SQL Sonuçları
  */
 $counts = getTableCounts($pdo);
 
-// Canlı JOIN'li SELECT sorgusu sonuçları (SQL Örnekleri Kutusu için)
-$liveFlights = $pdo->query(
-    'SELECT u.ucus_no, h.sirket_adi, u.kalkis_yeri, u.varis_yeri, u.kalkis_saati
-     FROM UCUS u
-     INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu
-     ORDER BY u.kalkis_saati ASC'
-)->fetchAll();
+$perPage = 8;
+$fq = trim((string)($_GET['fq'] ?? ''));
+$rq = trim((string)($_GET['rq'] ?? ''));
+$fp = max(1, (int)($_GET['fp'] ?? 1));
+$rp = max(1, (int)($_GET['rp'] ?? 1));
 
-$liveReservations = $pdo->query(
-    'SELECT r.rezervasyon_kodu, y.ad AS yolcu_adi, h.sirket_adi, u.ucus_no, u.kalkis_yeri, u.varis_yeri, r.tarih, r.koltuk_no
-     FROM REZERVASYON r
-     INNER JOIN YOLCU y ON r.kimlik_no = y.kimlik_no
-     INNER JOIN UCUS u ON r.ucus_no = u.ucus_no
-     INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu
-     ORDER BY r.tarih DESC'
-)->fetchAll();
+// 1) Canlı Uçuş JOIN (Arama + Pagination)
+$fWhere = '';
+$fParams = [];
+if ($fq !== '') {
+    $fWhere = 'WHERE u.ucus_no LIKE ? OR h.sirket_adi LIKE ? OR u.kalkis_yeri LIKE ? OR u.varis_yeri LIKE ?';
+    $fLike = '%' . $fq . '%';
+    $fParams = [$fLike, $fLike, $fLike, $fLike];
+}
+$stmtFCount = $pdo->prepare(
+    "SELECT COUNT(*) FROM `UCUS` u INNER JOIN `HAVAYOLU_SIRKETI` h ON u.sirket_kodu = h.sirket_kodu {$fWhere}"
+);
+$stmtFCount->execute($fParams);
+$totalLiveFlights = (int)$stmtFCount->fetchColumn();
+$totalFlightPages = max(1, (int)ceil($totalLiveFlights / $perPage));
+if ($fp > $totalFlightPages) {
+    $fp = $totalFlightPages;
+}
+$fOffset = ($fp - 1) * $perPage;
+
+$stmtFlights = $pdo->prepare(
+    "SELECT u.ucus_no, h.sirket_adi, u.kalkis_yeri, u.varis_yeri, u.kalkis_saati
+     FROM `UCUS` u
+     INNER JOIN `HAVAYOLU_SIRKETI` h ON u.sirket_kodu = h.sirket_kodu
+     {$fWhere}
+     ORDER BY u.kalkis_saati ASC
+     LIMIT {$perPage} OFFSET {$fOffset}"
+);
+$stmtFlights->execute($fParams);
+$liveFlights = $stmtFlights->fetchAll();
+
+// 2) Canlı Rezervasyon 4-Tablo JOIN (Arama + Pagination)
+$rWhere = '';
+$rParams = [];
+if ($rq !== '') {
+    $rWhere = 'WHERE r.rezervasyon_kodu LIKE ? OR y.ad LIKE ? OR u.ucus_no LIKE ? OR h.sirket_adi LIKE ? OR r.koltuk_no LIKE ?';
+    $rLike = '%' . $rq . '%';
+    $rParams = [$rLike, $rLike, $rLike, $rLike, $rLike];
+}
+$stmtRCount = $pdo->prepare(
+    "SELECT COUNT(*)
+     FROM `REZERVASYON` r
+     INNER JOIN `YOLCU` y ON r.kimlik_no = y.kimlik_no
+     INNER JOIN `UCUS` u ON r.ucus_no = u.ucus_no
+     INNER JOIN `HAVAYOLU_SIRKETI` h ON u.sirket_kodu = h.sirket_kodu
+     {$rWhere}"
+);
+$stmtRCount->execute($rParams);
+$totalLiveRes = (int)$stmtRCount->fetchColumn();
+$totalResPages = max(1, (int)ceil($totalLiveRes / $perPage));
+if ($rp > $totalResPages) {
+    $rp = $totalResPages;
+}
+$rOffset = ($rp - 1) * $perPage;
+
+$stmtRes = $pdo->prepare(
+    "SELECT r.rezervasyon_kodu, y.ad AS yolcu_adi, h.sirket_adi, u.ucus_no, u.kalkis_yeri, u.varis_yeri, r.tarih, r.koltuk_no
+     FROM `REZERVASYON` r
+     INNER JOIN `YOLCU` y ON r.kimlik_no = y.kimlik_no
+     INNER JOIN `UCUS` u ON r.ucus_no = u.ucus_no
+     INNER JOIN `HAVAYOLU_SIRKETI` h ON u.sirket_kodu = h.sirket_kodu
+     {$rWhere}
+     ORDER BY r.tarih DESC, r.rezervasyon_kodu ASC
+     LIMIT {$perPage} OFFSET {$rOffset}"
+);
+$stmtRes->execute($rParams);
+$liveReservations = $stmtRes->fetchAll();
+
+$baseQuery = array_filter([
+    'tab' => 'ozet',
+    'fq'  => $fq !== '' ? $fq : null,
+    'rq'  => $rq !== '' ? $rq : null,
+    'fp'  => $fp,
+    'rp'  => $rp,
+], static fn($v) => $v !== null);
 ?>
 
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-3">
@@ -29,10 +93,10 @@ $liveReservations = $pdo->query(
             <i class="bi bi-speedometer2 me-2"></i>Özet Paneli &amp; Örnek Veri Yükleme (Populate)
         </h2>
         <p class="text-muted mb-0 small">
-            Veritabanı kayıt durumunu görüntüleyin, tek tıkla örnek verileri yükleyin ve SQL sorgu sonuçlarını inceleyin.
+            Tek tıkla <strong>10 şirket, 25 telefon, 180 uçuş, 2500 yolcu ve 4500 rezervasyon</strong> yükleyin veya tüm verileri sıfırlayın.
         </p>
     </div>
-    <div class="d-flex gap-2">
+    <div class="d-flex gap-2 flex-wrap">
         <form method="post" action="index.php" class="d-inline">
             <input type="hidden" name="action" value="populate">
             <input type="hidden" name="redirect_tab" value="ozet">
@@ -41,12 +105,11 @@ $liveReservations = $pdo->query(
             </button>
         </form>
         <form method="post" action="index.php" class="d-inline"
-              onsubmit="return confirm('Tüm tablolardaki mevcut veriler silinip başlangıç örnek verileri yeniden yüklenecek. Onaylıyor musunuz?');">
-            <input type="hidden" name="action" value="populate">
-            <input type="hidden" name="reset" value="1">
+              onsubmit="return confirm('Tüm tablolardaki mevcut veriler kalıcı olarak silinecek (örnek veriler yeniden yüklenmeyecek). Onaylıyor musunuz?');">
+            <input type="hidden" name="action" value="reset_data">
             <input type="hidden" name="redirect_tab" value="ozet">
             <button type="submit" class="btn btn-outline-danger">
-                <i class="bi bi-arrow-clockwise me-1"></i>Sıfırla ve Yükle
+                <i class="bi bi-trash3-fill me-1"></i>Verileri Sıfırla
             </button>
         </form>
     </div>
@@ -72,7 +135,7 @@ $liveReservations = $pdo->query(
                         <span class="text-muted small fw-semibold"><?= e($c['label']) ?></span>
                         <i class="bi <?= e($c['icon']) ?> fs-4 text-<?= e($c['color']) ?>"></i>
                     </div>
-                    <div class="fs-2 fw-bold text-dark"><?= e($counts[$c['table']]) ?></div>
+                    <div class="fs-2 fw-bold text-dark"><?= number_format($counts[$c['table']], 0, ',', '.') ?></div>
                     <div class="small text-muted font-monospace"><?= e($c['table']) ?></div>
                 </div>
             </div>
@@ -104,18 +167,19 @@ $liveReservations = $pdo->query(
                 <h4 class="h6 fw-bold text-primary"><i class="bi bi-2-circle me-1"></i>INSERT (Prepared Statement ile Yeni Kayıt)</h4>
                 <pre class="bg-dark text-light p-3 rounded small mb-0"><code>INSERT INTO REZERVASYON (rezervasyon_kodu, tarih, koltuk_no, kimlik_no, ucus_no)
 VALUES (?, ?, ?, ?, ?);
--- Örnek: ('PNR1005', '2026-11-27', '14B', '12345678901', 'TK2150')</code></pre>
+-- Örnek: ('PNR10001', '2026-10-02', '01A', '10000000001', 'TK1001')</code></pre>
             </div>
 
-            <!-- SELECT (JOIN) -->
+            <!-- SELECT (JOIN + LIMIT/OFFSET) -->
             <div class="col-lg-6">
-                <h4 class="h6 fw-bold text-info-emphasis"><i class="bi bi-3-circle me-1"></i>SELECT (Çoklu Tablo JOIN Sorgusu)</h4>
+                <h4 class="h6 fw-bold text-info-emphasis"><i class="bi bi-3-circle me-1"></i>SELECT (Çoklu Tablo JOIN + Pagination)</h4>
                 <pre class="bg-dark text-light p-3 rounded small mb-0"><code>SELECT r.rezervasyon_kodu, y.ad AS yolcu_adi, h.sirket_adi,
        u.ucus_no, u.kalkis_yeri, u.varis_yeri, r.tarih, r.koltuk_no
 FROM REZERVASYON r
 INNER JOIN YOLCU y ON r.kimlik_no = y.kimlik_no
 INNER JOIN UCUS u ON r.ucus_no = u.ucus_no
-INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu;</code></pre>
+INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu
+LIMIT 8 OFFSET 0;</code></pre>
             </div>
 
             <!-- DELETE -->
@@ -129,13 +193,25 @@ INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu;</code></pre>
     </div>
 </div>
 
-<!-- Canlı SELECT JOIN Sonuçları -->
+<!-- Canlı SELECT JOIN Sonuçları (Sayfalamalı ve Aramalı) -->
 <div class="row g-4">
     <div class="col-lg-6">
         <div class="card border-0 shadow-sm h-100">
-            <div class="card-header bg-white border-bottom py-2 d-flex justify-content-between align-items-center">
-                <span class="fw-semibold small"><i class="bi bi-table me-1 text-primary"></i>Canlı Sonuç: UCUS + HAVAYOLU_SIRKETI (JOIN)</span>
-                <span class="badge bg-primary"><?= count($liveFlights) ?> kayıt</span>
+            <div class="card-header bg-white border-bottom py-2">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <span class="fw-semibold small"><i class="bi bi-table me-1 text-primary"></i>Canlı Sonuç: UCUS + HAVAYOLU_SIRKETI (JOIN)</span>
+                    <span class="badge bg-primary"><?= number_format($totalLiveFlights, 0, ',', '.') ?> kayıt</span>
+                </div>
+                <form method="get" action="index.php" class="d-flex gap-1">
+                    <input type="hidden" name="tab" value="ozet">
+                    <?php if ($rq !== ''): ?><input type="hidden" name="rq" value="<?= e($rq) ?>"><?php endif; ?>
+                    <input type="hidden" name="rp" value="<?= $rp ?>">
+                    <input type="text" name="fq" value="<?= e($fq) ?>" class="form-control form-control-sm" placeholder="Uçuş no, şirket veya rota ara...">
+                    <button type="submit" class="btn btn-sm btn-outline-primary"><i class="bi bi-search"></i></button>
+                    <?php if ($fq !== ''): ?>
+                        <a href="index.php?<?= e(http_build_query(array_filter(['tab' => 'ozet', 'rq' => $rq !== '' ? $rq : null, 'rp' => $rp]))) ?>" class="btn btn-sm btn-outline-secondary" title="Temizle"><i class="bi bi-x-lg"></i></a>
+                    <?php endif; ?>
+                </form>
             </div>
             <div class="card-body p-0">
                 <div class="table-responsive">
@@ -150,7 +226,7 @@ INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu;</code></pre>
                         </thead>
                         <tbody>
                             <?php if (empty($liveFlights)): ?>
-                                <tr><td colspan="4" class="text-center text-muted py-3">Kayıt yok. Yukarıdan "Örnek Verileri Yükle" butonuna tıklayın.</td></tr>
+                                <tr><td colspan="4" class="text-center text-muted py-3">Kayıt bulunamadı.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($liveFlights as $f): ?>
                                     <tr>
@@ -165,14 +241,32 @@ INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu;</code></pre>
                     </table>
                 </div>
             </div>
+            <?php if ($totalFlightPages > 1): ?>
+            <div class="card-footer bg-white border-top py-2 d-flex justify-content-between align-items-center">
+                <span class="text-muted small">Sayfa <?= $fp ?> / <?= $totalFlightPages ?></span>
+                <?= renderPagination($fp, $totalFlightPages, $baseQuery, 'fp') ?>
+            </div>
+            <?php endif; ?>
         </div>
     </div>
 
     <div class="col-lg-6">
         <div class="card border-0 shadow-sm h-100">
-            <div class="card-header bg-white border-bottom py-2 d-flex justify-content-between align-items-center">
-                <span class="fw-semibold small"><i class="bi bi-table me-1 text-danger"></i>Canlı Sonuç: REZERVASYON 4-Tablo JOIN</span>
-                <span class="badge bg-danger"><?= count($liveReservations) ?> kayıt</span>
+            <div class="card-header bg-white border-bottom py-2">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <span class="fw-semibold small"><i class="bi bi-table me-1 text-danger"></i>Canlı Sonuç: REZERVASYON 4-Tablo JOIN</span>
+                    <span class="badge bg-danger"><?= number_format($totalLiveRes, 0, ',', '.') ?> kayıt</span>
+                </div>
+                <form method="get" action="index.php" class="d-flex gap-1">
+                    <input type="hidden" name="tab" value="ozet">
+                    <?php if ($fq !== ''): ?><input type="hidden" name="fq" value="<?= e($fq) ?>"><?php endif; ?>
+                    <input type="hidden" name="fp" value="<?= $fp ?>">
+                    <input type="text" name="rq" value="<?= e($rq) ?>" class="form-control form-control-sm" placeholder="PNR, yolcu, uçuş veya koltuk ara...">
+                    <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-search"></i></button>
+                    <?php if ($rq !== ''): ?>
+                        <a href="index.php?<?= e(http_build_query(array_filter(['tab' => 'ozet', 'fq' => $fq !== '' ? $fq : null, 'fp' => $fp]))) ?>" class="btn btn-sm btn-outline-secondary" title="Temizle"><i class="bi bi-x-lg"></i></a>
+                    <?php endif; ?>
+                </form>
             </div>
             <div class="card-body p-0">
                 <div class="table-responsive">
@@ -187,7 +281,7 @@ INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu;</code></pre>
                         </thead>
                         <tbody>
                             <?php if (empty($liveReservations)): ?>
-                                <tr><td colspan="4" class="text-center text-muted py-3">Kayıt yok. Yukarıdan "Örnek Verileri Yükle" butonuna tıklayın.</td></tr>
+                                <tr><td colspan="4" class="text-center text-muted py-3">Kayıt bulunamadı.</td></tr>
                             <?php else: ?>
                                 <?php foreach ($liveReservations as $r): ?>
                                     <tr>
@@ -202,6 +296,12 @@ INNER JOIN HAVAYOLU_SIRKETI h ON u.sirket_kodu = h.sirket_kodu;</code></pre>
                     </table>
                 </div>
             </div>
+            <?php if ($totalResPages > 1): ?>
+            <div class="card-footer bg-white border-top py-2 d-flex justify-content-between align-items-center">
+                <span class="text-muted small">Sayfa <?= $rp ?> / <?= $totalResPages ?></span>
+                <?= renderPagination($rp, $totalResPages, $baseQuery, 'rp') ?>
+            </div>
+            <?php endif; ?>
         </div>
     </div>
 </div>
